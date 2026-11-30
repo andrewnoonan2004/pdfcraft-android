@@ -4,7 +4,8 @@
 //! Each visible annotation's normal appearance (for check boxes and radio buttons, the one its
 //! `/AS` selects) is drawn into the page with the matrix of ISO 32000-2 §12.5.5 (Algorithm 8.1:
 //! the appearance's bounding box, transformed by its `/Matrix`, mapped onto `/Rect`). Hidden
-//! annotations are left alone; links are kept (they have no ink and stay clickable). Flattened
+//! annotations and replies are left alone (a reply is not shown on the page: [`is_reply`]);
+//! links are kept (they have no ink and stay clickable). Flattened
 //! comments take their pop-ups and replies with them; flattened widgets are removed from the
 //! form's field tree. An annotation whose appearance cannot be drawn is not flattened: it stays
 //! as it is, so no comment or field value is lost with nothing in its place.
@@ -18,6 +19,21 @@ use crate::{EditError, check, n, page_list, place_tagged};
 const HIDDEN: i64 = 2;
 const NO_ROTATE: i64 = 16;
 const NO_VIEW: i64 = 32;
+
+/// A reply of type R: a markup annotation with an `/IRT` to the annotation it answers and an
+/// `/RT` other than `/Group` (R is the default, so a missing, unknown or malformed `/RT` reads as
+/// R, as the comment list reads it). It is shown in its comment's thread, never on the page
+/// ("Interactive PDF processors shall not display replies to an annotation individually", ISO
+/// 32000-2 Table 172), so flattening neither draws it nor builds it an appearance; it goes with
+/// its comment. A `/RT /Group` member is part of its group's look and is flattened as any other
+/// annotation. `/IRT` is a markup annotation's entry: a widget, link or pop-up with one is no
+/// reply, and is flattened (or kept) as it would be without. Keep in step with hayro-interpret's
+/// PdfCraft patch (81).
+fn is_reply(doc: &Document, d: &Dict) -> bool {
+    !matches!(d.name(b"Subtype"), Some(b"Widget" | b"Link" | b"Popup"))
+        && d.get(b"IRT").is_some_and(|o| doc.resolve(o).as_dict().is_some())
+        && d.get(b"RT").map(|o| doc.resolve(o)).as_deref().and_then(Object::as_name) != Some(b"Group")
+}
 
 fn nums(doc: &Document, o: Option<&Object>) -> Option<Vec<f64>> {
     let o = doc.resolve(o?);
@@ -319,7 +335,8 @@ fn undrawn_on(doc: &Document, all: &[pdfcraft_model::Page], pages: &[usize], whi
             }
             let Some(d) = doc.resolve(entry).as_dict().cloned() else { continue };
             let flags = d.get(b"F").and_then(|f| doc.resolve(f).as_int()).unwrap_or(0);
-            if !selected(doc, &d, which) || flags & (HIDDEN | NO_VIEW) != 0 || !transferable(doc, &d, usable_properties) {
+            // A reply is never drawn into the page (`is_reply`), so its text can't bake in a `?`.
+            if !selected(doc, &d, which) || flags & (HIDDEN | NO_VIEW) != 0 || !transferable(doc, &d, usable_properties) || is_reply(doc, &d) {
                 continue;
             }
             let widget = d.name(b"Subtype") == Some(b"Widget");
@@ -346,11 +363,58 @@ fn prepare_appearances(doc: &mut Document, list: &[Object], which: Which, retain
             continue;
         }
         let flags = d.get(b"F").and_then(|f| doc.resolve(f).as_int()).unwrap_or(0);
-        if flags & (HIDDEN | NO_VIEW) != 0 || appearance(doc, &d).is_some() {
+        // A reply is not shown on the page (`is_reply`), so it gets no appearance either.
+        if flags & (HIDDEN | NO_VIEW) != 0 || is_reply(doc, &d) || appearance(doc, &d).is_some() {
             continue;
         }
+        // A subtype this build cannot draw fails here and is kept below, so the comment is not
+        // deleted with nothing drawn in its place. (Text the standard fonts can't draw was
+        // refused before anything changed: `undrawn_on`.)
         let _ = pdfcraft_annot::set_appearance(doc, r);
     }
+}
+
+/// Adds to `gone` and `gone_inline` the pop-ups and replies of what is in them, at any depth of
+/// the thread and in any order of `/Annots`, passing by the entries `stays` keeps. What points at
+/// each annotation (a pop-up by `/Parent`, a reply by `/IRT`) is gathered once, then followed
+/// from what went. `/Annots` should hold references (ISO 32000-2 Table 31), but a pop-up or
+/// reply written inline still goes with what it points at; nothing can point at it in turn.
+fn take_threads(
+    doc: &Document,
+    list: &[Object],
+    gone: &mut HashSet<ObjRef>,
+    gone_inline: &mut HashSet<usize>,
+    stays: impl Fn(usize, &Object) -> bool,
+) {
+    let mut pointing: HashMap<ObjRef, Vec<ObjRef>> = HashMap::new();
+    let mut pointing_inline: Vec<(ObjRef, usize)> = Vec::new();
+    for (k, entry) in list.iter().enumerate() {
+        if stays(k, entry) {
+            continue;
+        }
+        let r = entry.as_ref();
+        let obj = doc.resolve(entry);
+        let Some(d) = obj.as_dict() else { continue };
+        let popup_of = d.reference(b"Parent").filter(|_| d.name(b"Subtype") == Some(b"Popup"));
+        // Only a reply goes with what it answers: a `/RT /Group` member was drawn (and went) or
+        // stays, hidden or undrawable, as any annotation.
+        let reply_to = d.reference(b"IRT").filter(|_| is_reply(doc, d));
+        for p in popup_of.into_iter().chain(reply_to) {
+            match r {
+                Some(r) => pointing.entry(p).or_default().push(r),
+                None => pointing_inline.push((p, k)),
+            }
+        }
+    }
+    let mut follow: Vec<ObjRef> = gone.iter().copied().collect();
+    while let Some(p) = follow.pop() {
+        for &r in pointing.get(&p).into_iter().flatten() {
+            if gone.insert(r) {
+                follow.push(r);
+            }
+        }
+    }
+    gone_inline.extend(pointing_inline.into_iter().filter(|(p, _)| gone.contains(p)).map(|(_, k)| k));
 }
 
 /// Runs [`flatten_in`] on a copy of `doc` (unchanged objects are shared) and keeps it only on
@@ -431,7 +495,8 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which) -> Result<usize
                 continue;
             }
             let flags = d.get(b"F").and_then(|f| doc.resolve(f).as_int()).unwrap_or(0);
-            if flags & (HIDDEN | NO_VIEW) != 0 {
+            // Not on the page, so not drawn into it; a reply goes with its comment (below).
+            if flags & (HIDDEN | NO_VIEW) != 0 || is_reply(doc, d) {
                 continue;
             }
             let rect = nums(doc, d.get(b"Rect")).filter(|r| r.len() == 4).map(|r| [r[0].min(r[2]), r[1].min(r[3]), r[0].max(r[2]), r[1].max(r[3])]);
@@ -491,19 +556,11 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which) -> Result<usize
             continue;
         }
         // Pop-ups and replies of what was flattened go too, except a reply that stayed because
-        // it could not be drawn: its content would go with nothing in its place.
-        for entry in &list {
-            let Some(r) = entry.as_ref() else { continue };
-            if undrawn.contains(&r) || retained.refs.contains(&r) {
-                continue;
-            }
-            let obj = doc.get(r);
-            let Some(d) = obj.as_dict() else { continue };
-            let points_at = |k: &[u8]| d.reference(k).is_some_and(|t| gone.contains(&t));
-            if points_at(b"Parent") && d.name(b"Subtype") == Some(b"Popup") || points_at(b"IRT") {
-                gone.insert(r);
-            }
-        }
+        // it could not be drawn (its content would go with nothing in its place) and what is
+        // retained with its thread.
+        take_threads(doc, &list, &mut gone, &mut gone_inline, |k, entry| {
+            entry.as_ref().is_some_and(|r| undrawn.contains(&r)) || retained.contains(k, entry)
+        });
         let kept: Vec<Object> = list
             .iter()
             .enumerate()
@@ -564,6 +621,22 @@ thread_local! {
 
 /// Remove flattened widgets from the AcroForm field tree, and fields left without widgets. With
 /// `on_page`, also the widgets (fields without kids) that are on no page.
+/// Whether the field at `r` is a signature field: its `/FT`, or the nearest one up its `/Parent`
+/// chain (field types are inherited). The walk stops after 64 parents, so a cycle ends.
+fn is_signature_field(doc: &Document, r: ObjRef) -> bool {
+    let mut node = r;
+    for _ in 0..=64 {
+        let obj = doc.get(node);
+        let Some(d) = obj.as_dict() else { return false };
+        if let Some(ft) = d.get(b"FT").map(|v| doc.resolve(v)).and_then(|v| v.as_name().map(|n| n.to_vec())) {
+            return ft == b"Sig";
+        }
+        let Some(parent) = d.get(b"Parent").and_then(|p| p.as_ref()) else { return false };
+        node = parent;
+    }
+    false
+}
+
 fn prune_fields(doc: &mut Document, widgets: &HashSet<ObjRef>, on_page: Option<&HashSet<ObjRef>>) -> Result<(), EditError> {
     let Some(root) = doc.root() else { return Ok(()) };
     let Some(af) = doc.get(root).as_dict().and_then(|d| d.get(b"AcroForm").cloned()) else { return Ok(()) };
@@ -623,10 +696,45 @@ fn prune_fields(doc: &mut Document, widgets: &HashSet<ObjRef>, on_page: Option<&
     let mut known = HashMap::new();
     let survivors: Vec<Object> =
         fields.iter().filter(|f| f.as_ref().is_none_or(|r| keep(doc, r, widgets, on_page, &mut known, 0).0)).cloned().collect();
-    if survivors.len() == fields.len() && widgets.is_empty() {
+    // A field taken out of a kept parent's `/Kids` leaves `/Fields` as long as it was, and still
+    // needs `/CO` and `/SigFlags` cleaned.
+    let removed_any = known.values().any(|&(survives, _)| !survives);
+    if survivors.len() == fields.len() && widgets.is_empty() && !removed_any {
         return Ok(()); // only looked for fields on no page, and there were none
     }
+    // Every field left in the tree, however deep: `known` stops at the depth cutoff, so walk the
+    // kept tree again from `/Fields`, each node once (a cycle ends where it began).
+    let mut surviving: HashSet<ObjRef> = HashSet::new();
+    let mut stack: Vec<ObjRef> = survivors.iter().filter_map(Object::as_ref).collect();
+    while let Some(r) = stack.pop() {
+        if widgets.contains(&r) || matches!(known.get(&r), Some(&(false, _))) || !surviving.insert(r) {
+            continue;
+        }
+        let Some(d) = doc.get(r).as_dict().cloned() else { continue };
+        if let Some(kids) = d.get(b"Kids").map(|k| doc.resolve(k)).and_then(|k| k.as_array().cloned()) {
+            stack.extend(kids.iter().filter_map(Object::as_ref));
+        }
+    }
     af_dict.set(b"Fields".to_vec(), Object::Array(survivors));
+    // #2670: the calculation order keeps only the fields that are left, and goes once it is empty.
+    // Only the form's keys change: an indirect `/CO` or `/SigFlags` may be shared, so it is neither
+    // freed (that would null the other references) nor rewritten (they would see the shorter
+    // list). A shortened order is the form's own direct array; once nothing refers to the old
+    // object, a full save leaves it out.
+    if let Some(co_obj) = af_dict.get(b"CO").cloned() {
+        let co_array = doc.resolve(&co_obj).as_array().cloned().unwrap_or_default();
+        let before = co_array.len();
+        let co_survivors: Vec<Object> = co_array.into_iter().filter(|item| item.as_ref().is_some_and(|r| surviving.contains(&r))).collect();
+        if co_survivors.is_empty() {
+            af_dict.remove(b"CO");
+        } else if co_survivors.len() != before {
+            af_dict.set(b"CO".to_vec(), Object::Array(co_survivors));
+        }
+    }
+    // #2670: with no signature field left, the form no longer claims to hold signatures.
+    if !surviving.iter().any(|&r| is_signature_field(doc, r)) {
+        af_dict.remove(b"SigFlags");
+    }
     match af_ref {
         Some(r) => doc.set(r, Object::Dict(af_dict)),
         None => doc.update_dict(root, |d| d.set(b"AcroForm".to_vec(), Object::Dict(af_dict)))?,
